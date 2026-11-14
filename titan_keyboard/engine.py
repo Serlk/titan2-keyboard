@@ -212,12 +212,12 @@ class Engine:
     def tick(self, t):
         """Долгое нажатие: заменить уже вставленную букву, пока клавиша держится."""
         out = []
-        if self._space and not self._space[1] and t - self._space[0] >= self.long_press_s:
+        if self._space and not self._space[1] and t >= self._space[0] + self.long_press_s:
             self._space[1] = True
             out.append(Keys("tab"))       # удержание пробела в терминале — Tab (дополнение)
         for key, p in self._press.items():
             t0, inserted, upper, fired = p
-            if fired or t - t0 < self.long_press_s or self.long_press == "off":
+            if fired or t < t0 + self.long_press_s or self.long_press == "off":   # как в next_deadline
                 continue
             p[3] = True
             ch = self._long_press_char(key, inserted, upper)
@@ -225,6 +225,15 @@ class Engine:
                 self._multi = None
                 out += [Delete(len(inserted)), Commit(ch)]
         return out
+
+    def next_deadline(self):
+        """Когда tick() станет что-то делать (время, как у key_down); None — нечего ждать."""
+        times = []
+        if self._space and not self._space[1]:
+            times.append(self._space[0] + self.long_press_s)
+        if self.long_press != "off":
+            times += [p[0] + self.long_press_s for p in self._press.values() if not p[3]]
+        return min(times, default=None)
 
     def cancel(self, key):
         """Нажатие оказалось жестом («нажал и повёл»): забыть его — ни долгого нажатия, ни мульти-тапа."""

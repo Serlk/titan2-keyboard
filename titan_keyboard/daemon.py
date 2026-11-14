@@ -21,18 +21,20 @@
     WAYLAND_DISPLAY=wayland-2 python3 -m titan_keyboard.daemon
 """
 
+import fcntl
 import json
+import math
 import os
 import re
 import signal
 import socket
-import subprocess
+import struct
 import sys
 import time
 
 import evdev
 from evdev import UInput, ecodes as E
-from gi.repository import GLib
+from gi.repository import Gio, GLib
 
 from .device import keymaps
 
@@ -40,6 +42,7 @@ from . import config
 from .autocorrect import AutoCorrector, policy, should_capitalize
 from .bar import ItemsBar, LedBar
 from .clipboard import HISTORY, PINS, ClipboardWatcher, History
+from .conn import Conn
 from .engine import DATA, Commit, Delete, Engine, Key, Keys
 from .expansion import Expander, shortcode_query
 from .ime import InputMethod
@@ -72,6 +75,10 @@ TEXT_RAW = {"ENTER", "BKSP"}
 PRIVATE_PURPOSES = {8, 9}  # zwp_text_input_v3.content_purpose: password, pin
 PASTE_WAIT_S = 1.0         # после панели ждём, пока поле ввода вернёт фокус, затем — Ctrl+V
 CTRL = {E.KEY_LEFTCTRL, E.KEY_RIGHTCTRL}
+EVIOCSCLOCKID = 0x400445a0  # _IOW('E', 0xa0, int): часы для меток времени событий
+LEARN_SAVE_S = 10          # выученные слова пишутся на диск не чаще раза в столько секунд
+CLIP_EXPIRE_MAX_S = 3600   # дольше таймер истечения буфера не ставим: после сна телефона — перепроверить
+COPY_TIMEOUT_S = 2         # wl-copy, который не завершился за это время, прерываем
 
 
 def log(*a):
@@ -100,7 +107,12 @@ class Daemon:
         self.kbd = find_keyboard()
         if not self.kbd:
             sys.exit("клавиатура не найдена или нет доступа (группа input)")
+        self.ev_monotonic = self._monotonic_events()
         self.keymap, self.control, self.on_device = keymaps.for_device(self.kbd.name)
+        self._timer = None              # ближайший срок: долгое нажатие, удержание sym, вставка
+        self._clip_timer = None         # истечение записей буфера
+        self._learn_timer = None        # отложенная запись выученных слов
+        self._cfg_timer = None          # config.toml поменялся — перечитать чуть позже
         self.name_to_code = {}
         for code, name in self.keymap.items():
             self.name_to_code.setdefault(name, code)
@@ -116,7 +128,7 @@ class Daemon:
         self.titan = False
         self.shell = None
         self.expander = Expander(prefix=self.cfg.snippet_prefix)
-        self.suggester = Suggester()
+        self.suggester = Suggester(learned=Learned(on_dirty=self._learned_dirty))
         self.corrector = AutoCorrector()
         self.clipboard = History(path=HISTORY, legacy_pins=PINS)
         self._clipboard_config()
@@ -133,6 +145,7 @@ class Daemon:
         except Exception as e:          # без layer-shell клавиатура работает и без полос
             log("полосы недоступны:", e)
             self.bar = self.items_bar = self.symview = None
+        self.ime = None
         self.ime = InputMethod(self._field)
         if not self.ime.available:
             log("IME занят другим методом ввода: буквы пойдут как обычные клавиши")
@@ -140,7 +153,8 @@ class Daemon:
         self.clip_watch = ClipboardWatcher(self.clipboard, self._clipboard_changed, private=self._private_field)
         self._listen()
         GLib.io_add_watch(self.kbd.fd, GLib.IO_IN, self._kbd_events)
-        GLib.timeout_add(20, self._tick)
+        self._watch_config()
+        self._field(self.ime.state)     # поле могло открыться ещё до того, как IME был готов
         log("клавиатура:", self.kbd.name, "| профиль:", "Titan 2" if self.on_device else "ноутбук")
         if self.on_device:
             self.set_titan(True)
@@ -169,38 +183,104 @@ class Daemon:
         v = self.variations.map.get(ch)
         return v[0] if v else None
 
-    def _tick(self):
-        now = time.monotonic()
-        if self.sym_hold and now - self.t0 - self.sym_hold[0] >= self.engine.long_press_s:
+    def _watch_config(self):
+        """config.toml поменяли — перечитать на лету (inotify, без опроса)."""
+        try:
+            os.makedirs(os.path.dirname(config.CONFIG), exist_ok=True)
+            self.cfg_monitor = Gio.File.new_for_path(os.path.dirname(config.CONFIG)).monitor_directory(
+                Gio.FileMonitorFlags.WATCH_MOVES, None)
+        except (OSError, GLib.Error) as e:
+            log("за config.toml не слежу:", e)
+            return
+        self.cfg_monitor.connect("changed", self._config_event)
+
+    def _config_event(self, monitor, f, other, event):
+        names = {f.get_basename(), other.get_basename() if other else None}
+        if os.path.basename(config.CONFIG) in names and self._cfg_timer is None:
+            self._cfg_timer = GLib.timeout_add(200, self._config_check)   # запись могла быть не одна
+
+    def _config_check(self):
+        self._cfg_timer = None
+        try:
+            mtime = os.path.getmtime(config.CONFIG)
+        except OSError:
+            mtime = None
+        if mtime != self.cfg_mtime:
+            self._load_config()
+            log("config.toml перечитан")
+            self._state_changed()
+            self._schedule()
+        return False
+
+    # ---------------------------------------------------------- таймеры
+
+    def _now(self):
+        return time.monotonic() - self.t0
+
+    def _schedule(self):
+        """Один таймер на ближайший срок; нечего ждать — процессор не будим."""
+        when = []
+        if self.titan and self.ime.state.active:
+            d = self.engine.next_deadline()
+            if d is not None:
+                when.append(d)
+        if self.sym_hold:
+            when.append(self.sym_hold[0] + self.engine.long_press_s)
+        if self.paste_pending:
+            when.append(self.paste_pending[1] - self.t0)
+        if self._timer is not None:
+            GLib.source_remove(self._timer)
+            self._timer = None
+        if when:
+            ms = max(1, math.ceil((min(when) - self._now()) * 1000))
+            self._timer = GLib.timeout_add(ms, self._on_timer)
+
+    def _on_timer(self):
+        self._timer = None
+        now = self._now()
+        if self.sym_hold and now >= self.sym_hold[0] + self.engine.long_press_s:
             # удержание sym — панель буфера; страница sym, на которую успели переключиться, отменяется
             self.engine.sym_page = self.sym_hold[1]
             self.sym_hold = None
             self._state_changed()
             self.open_clipboard()
-        if self.paste_pending and now > self.paste_pending[1]:
+        if self.paste_pending and time.monotonic() >= self.paste_pending[1]:
             text, _deadline = self.paste_pending
             self.paste_pending = None
             self._paste_by_keys(text)          # поле так и не вернулось — вставим через буфер
-        self._expire_check = getattr(self, "_expire_check", 0) + 1
-        if self._expire_check % 250 == 0 and self.clipboard.expire():     # раз в 5 с: пароли живут недолго
-            self._clipboard_changed()
-        # долгое нажатие
         if self.titan and self.ime.state.active:
-            actions = self.engine.tick(time.monotonic() - self.t0)
+            actions = self.engine.tick(now)    # долгое нажатие
             if actions:
                 self._apply(actions)
-        # config.toml поменяли — перечитать на лету
-        self._cfg_check = getattr(self, "_cfg_check", 0) + 1
-        if self._cfg_check % 100 == 0:
-            try:
-                mtime = os.path.getmtime(config.CONFIG)
-            except OSError:
-                mtime = None
-            if mtime != self.cfg_mtime:
-                self._load_config()
-                log("config.toml перечитан")
-                self._state_changed()
-        return True
+        self._schedule()
+        return False
+
+    def _schedule_expire(self):
+        """Таймер до ближайшего истечения записи буфера (пароли живут недолго)."""
+        if self._clip_timer is not None:
+            GLib.source_remove(self._clip_timer)
+            self._clip_timer = None
+        nxt = self.clipboard.next_expiry()
+        if nxt is not None:
+            secs = min(CLIP_EXPIRE_MAX_S, max(1, math.ceil(nxt - time.time())))
+            self._clip_timer = GLib.timeout_add_seconds(secs, self._on_expire)
+
+    def _on_expire(self):
+        self._clip_timer = None
+        if self.clipboard.expire():
+            self._clipboard_changed()          # и перепланирует таймер
+        else:
+            self._schedule_expire()
+        return False
+
+    def _learned_dirty(self):
+        if self._learn_timer is None:
+            self._learn_timer = GLib.timeout_add_seconds(LEARN_SAVE_S, self._flush_learned)
+
+    def _flush_learned(self):
+        self._learn_timer = None
+        self.suggester.learned.flush()
+        return False
 
     # ---------------------------------------------------------- страница sym на экране
 
@@ -228,32 +308,46 @@ class Daemon:
         GLib.io_add_watch(self.srv.fileno(), GLib.IO_IN, self._accept)
 
     def _accept(self, fd, cond):
-        conn, _ = self.srv.accept()
+        try:
+            sock, _ = self.srv.accept()
+        except BlockingIOError:
+            return True
+        conn = Conn(sock, self._gone)
         self.subscribers.append(conn)
         # новому подписчику — текущее состояние
         self._send_to(conn, {"ev": "titan", "on": self.titan})
         self._send_to(conn, {"ev": "field", **self._field_info()})
         self._send_to(conn, {"ev": "state", **self.engine.state()})
         self._send_to(conn, {"ev": "bar", "n": len(self.entries)})
-        conn.setblocking(False)
-        GLib.io_add_watch(conn.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self._from_subscriber, conn)
+        if conn.closed:
+            return True
+        conn.rwatch = GLib.io_add_watch(sock.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
+                                        self._from_subscriber, conn)
         log("подписчик подключился")
         return True
 
     def _from_subscriber(self, fd, cond, conn):
         """Команды подписчика: {"cmd": "pick_x", "x": 0..1} — пункт полосы под пальцем."""
         try:
-            data = conn.recv(4096) if cond & GLib.IO_IN else b""
+            data = conn.sock.recv(4096) if cond & GLib.IO_IN else b""
         except BlockingIOError:
             return True
         except OSError:
             data = b""
         if not data:
-            return self._gone(fd, cond, conn)
-        for line in data.splitlines():
+            conn.rwatch = None                 # обработчик снимется сам: возвращаем False
+            self._gone(conn)
+            return False
+        # строка может прийти по частям — хвост без \n ждёт продолжения
+        *lines, conn.inbuf = (conn.inbuf + data).split(b"\n")
+        if len(conn.inbuf) > 65536:
+            conn.inbuf = b""                   # строки такой длины не бывает — мусор
+        for line in lines:
             try:
                 msg = json.loads(line)
             except ValueError:
+                continue
+            if not isinstance(msg, dict):
                 continue
             if msg.get("cmd") == "retract":
                 self._retract(msg.get("key"))
@@ -268,14 +362,19 @@ class Daemon:
                 # программа настроек поменяла файлы: настройки, исправления, выученные слова
                 self._load_config()
                 self.corrector = AutoCorrector()
-                self.suggester.learned = Learned()
+                self.suggester.learned.reload()   # несохранённое обучение не теряется
                 log("настройки перечитаны по команде")
                 self._state_changed()
             elif msg.get("cmd") == "clipboard":
                 self.open_clipboard()
             elif msg.get("cmd") == "pick_x" and self.entries:
-                self.pick(min(len(self.entries) - 1, int(float(msg["x"]) * len(self.entries))))
-        return True
+                try:
+                    x = float(msg["x"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                self.pick(min(len(self.entries) - 1, max(0, int(x * len(self.entries)))))
+        self._schedule()
+        return not conn.closed
 
     def _retract(self, key):
         """Подписчик понял, что нажатие было жестом: стереть символ, вставленный этой клавишей."""
@@ -292,39 +391,45 @@ class Daemon:
                 self._tap(E.KEY_BACKSPACE)
         log("отозвано:", repr(text), "(жест", key + ")")
 
-    def _gone(self, fd, cond, conn):
+    def _gone(self, conn):
         if conn in self.subscribers:
             self.subscribers.remove(conn)
             log("подписчик отключился")
             self.mouse = False
         conn.close()
-        return False
+
+    @staticmethod
+    def _line(msg):
+        return (json.dumps(msg, ensure_ascii=False) + "\n").encode()
 
     def _send_to(self, conn, msg):
-        try:
-            conn.sendall((json.dumps(msg, ensure_ascii=False) + "\n").encode())
-            return True
-        except OSError:
-            if conn in self.subscribers:
-                self.subscribers.remove(conn)
-            return False
+        return conn.send(self._line(msg))
 
     def publish(self, **msg):
+        data = self._line(msg)
         for c in list(self.subscribers):
-            self._send_to(c, msg)
+            c.send(data)
 
     def _shell(self):
         """Индикаторы ⇧ alt sym и раскладки — в оболочку, если она есть."""
         msg = (json.dumps({"kbd": {**self.engine.state(), "field": self.ime.state.active}}) + "\n").encode()
-        for _ in range(2):
-            try:
-                if self.shell is None:
-                    self.shell = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    self.shell.connect(SHELL_SOCK)
-                self.shell.sendall(msg)
+        for _ in range(2):                    # оболочку перезапустили — одна попытка переподключиться
+            if self.shell is None:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.setblocking(False)
+                try:
+                    sock.connect(SHELL_SOCK)
+                except OSError:               # оболочки нет или она не принимает
+                    sock.close()
+                    return
+                self.shell = Conn(sock, self._shell_gone)
+            if self.shell.send(msg):
                 return
-            except OSError:
-                self.shell = None
+
+    def _shell_gone(self, conn):
+        conn.close()
+        if self.shell is conn:
+            self.shell = None
 
     def _state_changed(self):
         self.publish(ev="state", **self.engine.state())
@@ -347,6 +452,10 @@ class Daemon:
         return {"active": st.active, "purpose": int(st.purpose), "private": st.private}
 
     def _field(self, st):
+        if self.ime is None:
+            return                               # IME ещё создаётся; состояние подхватим после
+        if st.active and self.clipboard.expire():
+            self._clipboard_changed()            # после сна телефона таймер мог не успеть
         if self.paste_pending and st.active and self.ime.available:
             text, _deadline = self.paste_pending
             self.paste_pending = None
@@ -360,6 +469,7 @@ class Daemon:
         self._bar()
         self._refresh_items()
         self._symview()
+        self._schedule()
 
     # ---------------------------------------------------------- полоса вариаций и раскрытия
 
@@ -462,12 +572,14 @@ class Daemon:
         self.clipboard.expire()
         if not c.clipboard_history:
             self.clipboard.clear()
+        self._schedule_expire()
 
     def _private_field(self):
         st = self.ime.state
         return bool(st.active and (st.private or int(st.purpose) in PRIVATE_PURPOSES))
 
     def _clipboard_changed(self):
+        self._schedule_expire()
         self._refresh_items()
         if self.clip_panel:
             self.clip_panel.refresh()
@@ -476,6 +588,8 @@ class Daemon:
         if self._private_field():
             log("буфер: открыто поле пароля — панель не показываю")
             return                               # в поле пароля историю не показываем
+        if self.clipboard.expire():
+            self._clipboard_changed()
         if self.clip_panel is None:
             try:
                 from .clipboard_panel import ClipboardPanel
@@ -497,20 +611,45 @@ class Daemon:
     def _clipboard_chosen(self, text):
         if self.paste_into_field and self.cfg.clipboard_paste:
             self.paste_pending = (text, time.monotonic() + PASTE_WAIT_S)
+            self._schedule()
             return
-        self._copy(text)
         if self.cfg.clipboard_paste:
-            GLib.timeout_add(150, lambda: (self._paste_keys(), False)[1])
+            self._copy(text, then=lambda: GLib.timeout_add(150, lambda: (self._paste_keys(), False)[1]))
+        else:
+            self._copy(text)
 
-    def _copy(self, text):
+    def _copy(self, text, then=None):
+        """В буфер через wl-copy — асинхронно: главный цикл (и клавиши) не ждут. then() — когда готово."""
         try:
-            subprocess.run(["wl-copy"], input=text.encode(), timeout=2)
-        except (OSError, subprocess.SubprocessError) as e:
-            log("wl-copy:", e)
+            proc = Gio.Subprocess.new(["wl-copy"], Gio.SubprocessFlags.STDIN_PIPE)
+        except GLib.Error as e:
+            log("wl-copy:", e.message)
+            return
+        killer = {}
+
+        def kill():
+            killer.clear()
+            log("wl-copy: не завершился за", COPY_TIMEOUT_S, "с — прерываю")
+            proc.force_exit()
+            return False
+
+        def done(p, res):
+            if killer:
+                GLib.source_remove(killer.pop("id"))
+            try:
+                p.communicate_finish(res)
+            except GLib.Error as e:
+                log("wl-copy:", e.message)
+                return
+            if not (p.get_if_exited() and p.get_exit_status() == 0):
+                log("wl-copy: ошибка, код", p.get_exit_status() if p.get_if_exited() else "сигнал")
+            elif then:
+                then()
+        killer["id"] = GLib.timeout_add_seconds(COPY_TIMEOUT_S, kill)
+        proc.communicate_async(GLib.Bytes.new(text.encode()), None, done)
 
     def _paste_by_keys(self, text):
-        self._copy(text)
-        self._paste_keys()
+        self._copy(text, then=self._paste_keys)
 
     def _paste_keys(self):
         # в терминале Ctrl+V — это не вставка
@@ -598,21 +737,41 @@ class Daemon:
         self._bar()
         self._refresh_items()
         self._symview()
+        self._schedule()
 
     # ---------------------------------------------------------- ввод
 
+    def _monotonic_events(self):
+        """Метки времени событий — по CLOCK_MONOTONIC, как time.monotonic() (по умолчанию у evdev REALTIME)."""
+        try:
+            fcntl.ioctl(self.kbd.fd, EVIOCSCLOCKID, struct.pack("i", time.CLOCK_MONOTONIC))
+            return True
+        except OSError as e:
+            log("evdev: монотонные метки времени недоступны (", e, ") — беру время обработки")
+            return False
+
+    def _event_time(self, ev):
+        """Время нажатия, а не обработки: задержка главного цикла не ломает двойной тап и мульти-тап."""
+        now = time.monotonic()
+        ts = ev.timestamp() if self.ev_monotonic else now
+        if not now - 5 <= ts <= now + 0.001:
+            ts = now                        # метка явно не из этих часов
+        return ts - self.t0
+
     def _kbd_events(self, fd, cond):
+        alive = True
         try:
             for ev in self.kbd.read():
                 if ev.type == E.EV_KEY:
-                    self._key(ev.code, ev.value)
+                    self._key(ev.code, ev.value, self._event_time(ev))
         except BlockingIOError:
             pass
         except OSError as e:
             log("клавиатура потеряна:", e)
             self.set_titan(False)
-            return False
-        return True
+            alive = False
+        self._schedule()
+        return alive
 
     def _emit(self, code, value):
         self.ui.write(E.EV_KEY, code, value)
@@ -622,7 +781,8 @@ class Daemon:
         self._emit(code, 1)
         self._emit(code, 0)
 
-    def _key(self, code, value):
+    def _key(self, code, value, t):
+        """t — время события (секунды от self.t0, часы time.monotonic)."""
         ctl = self.control.get(code)
         if ctl == "TITAN_TOGGLE":
             if value == 1:
@@ -630,7 +790,6 @@ class Daemon:
             return
         if not self.titan:
             return
-        t = time.monotonic() - self.t0
         if ctl == "POWER":
             if value == 1:
                 self.publish(ev="key", code=code, key="POWER", v=1, t=t, consumed=False)
@@ -736,6 +895,7 @@ class Daemon:
     def shutdown(self):
         self.set_titan(False)
         self.clip_watch.stop()
+        self.suggester.learned.flush()
 
 
 def main():

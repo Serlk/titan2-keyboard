@@ -104,6 +104,12 @@ class History:
                 return max(0, round(when + self.private_s - self.clock()))
         return None
 
+    def next_expiry(self):
+        """Когда (по clock) истечёт ближайшая запись; None — ничего не истекает."""
+        times = [when + self.private_s if private else when + self.max_age_s
+                 for _t, when, private in self.entries if private or self.max_age_s]
+        return min(times, default=None)
+
     def expire(self):
         """Забыть устаревшее: пароли старше private_s, обычные старше max_age_s. True — что-то забыто."""
         now = self.clock()

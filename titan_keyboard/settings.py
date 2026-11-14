@@ -22,7 +22,7 @@ from . import config  # noqa: E402
 from .autocorrect import USER_CORRECTIONS  # noqa: E402
 from .engine import DATA  # noqa: E402
 from .expansion import SHORTCUT, SNIPPETS  # noqa: E402
-from .words import LEARNED  # noqa: E402
+from .words import LEARNED, normalize  # noqa: E402
 
 APP_ID = "org.titan.KeyboardSettings"
 SOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "titan-keyboard.sock")
@@ -321,7 +321,9 @@ class Settings(Adw.ApplicationWindow):
         def forget(w):
             d = _read_json(LEARNED, {"words": {}, "bigrams": {}})
             d.get("words", {}).pop(w, None)
-            d["bigrams"] = {k: v for k, v in d.get("bigrams", {}).items() if w not in k.split()}
+            # и как «следующее слово», и как предыдущее (ключ биграмм — нормализованная форма)
+            d["bigrams"] = {k: {nw: n for nw, n in v.items() if nw != w}
+                            for k, v in d.get("bigrams", {}).items() if k != normalize(w)}
             _write_json(LEARNED, d)
             notify_daemon()
             refill()

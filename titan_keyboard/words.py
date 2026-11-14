@@ -82,14 +82,14 @@ def script_of(word):
 
 class Dictionary:
     def __init__(self, lang, path=None):
-        self.freq = {}
+        freq = {}                     # нужен только на время построения: индекс хранит частоты сам
         with gzip.open(path or os.path.join(DICT_DIR, f"{lang}.tsv.gz"), "rt", encoding="utf-8") as f:
             for line in f:
                 w, _, fr = line.rstrip("\n").partition("\t")
-                if w and w not in self.freq:
-                    self.freq[w] = int(fr or 0)
+                if w and w not in freq:
+                    freq[w] = int(fr or 0)
         self.by_norm = {}
-        for w, fr in self.freq.items():
+        for w, fr in freq.items():
             self.by_norm.setdefault(normalize(w), []).append((w, fr))
         self.norms = sorted(self.by_norm)
         self.by_first = {}
@@ -106,33 +106,89 @@ class Dictionary:
 
 
 class Learned:
-    """Свои слова и биграммы. Хранится JSON-ом, пишется атомарно."""
+    """Свои слова и биграммы. Хранится JSON-ом, пишется атомарно.
 
-    def __init__(self, path=LEARNED):
+    on_dirty — отложенная запись: при изменениях вызывается он, а не запись на диск;
+    сохраняет flush() (демон — по таймеру и при выходе). Без on_dirty пишется сразу.
+    """
+
+    def __init__(self, path=LEARNED, on_dirty=None):
         self.path = path
-        self.words, self.bigrams = {}, {}
+        self.on_dirty = on_dirty
+        self._pending = []           # (слово, предыдущее) — выучено после последней записи
+        self._read()
+
+    def _read(self):
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(self.path, encoding="utf-8") as f:
                 d = json.load(f)
-            self.words, self.bigrams = d.get("words", {}), d.get("bigrams", {})
         except (OSError, ValueError):
-            pass
+            d = {}
+        d = d if isinstance(d, dict) else {}
+        words, bigrams = d.get("words", {}), d.get("bigrams", {})
+        self.words = {w: n for w, n in words.items() if isinstance(w, str) and isinstance(n, int)} \
+            if isinstance(words, dict) else {}
+        self.bigrams = {p: nxt for p, nxt in bigrams.items() if isinstance(nxt, dict)} \
+            if isinstance(bigrams, dict) else {}
+        self._index = sorted((normalize(w), w) for w in self.words)   # для поиска по началу
+        self._saved = set(self.words)         # что лежит на диске — чтобы заметить «забыть» из настроек
+
+    def _add(self, word, prev):
+        if word not in self.words:
+            bisect.insort(self._index, (normalize(word), word))
+        self.words[word] = self.words.get(word, 0) + 1
+        if prev:
+            nxt = self.bigrams.setdefault(normalize(prev), {})
+            nxt[word] = nxt.get(word, 0) + 1
 
     def learn(self, word, prev=""):
         if not word or len(word) > 40:
             return
-        self.words[word] = self.words.get(word, 0) + 1
-        if prev:
-            p = normalize(prev)
-            nxt = self.bigrams.setdefault(p, {})
-            nxt[word] = nxt.get(word, 0) + 1
-        self._save()
+        self._add(word, prev)
+        self._pending.append((word, prev))
+        if self.on_dirty:
+            self.on_dirty()
+        else:
+            self.flush()
+
+    def with_prefix(self, norm):
+        """Свои слова, нормализованная форма которых начинается с norm."""
+        i = bisect.bisect_left(self._index, (norm,))
+        while i < len(self._index) and self._index[i][0].startswith(norm):
+            yield self._index[i][1]
+            i += 1
 
     def forget(self, word):
         self.words.pop(word, None)
+        self._index = [e for e in self._index if e[1] != word]
         for nxt in self.bigrams.values():
             nxt.pop(word, None)
+        self._pending = [p for p in self._pending if p[0] != word]
         self._save()
+
+    def flush(self):
+        """Записать несохранённое обучение."""
+        if self._pending:
+            self._save()
+
+    def reload(self):
+        """Перечитать файл (его поменяла программа настроек), не потеряв ещё не записанное.
+
+        Слово, которое было на диске, а теперь пропало, — забыто в настройках: его
+        несохранённое обучение тоже отбрасывается.
+        """
+        before = self._saved
+        pending = self._pending
+        self._read()
+        forgotten = before - self._saved
+        self._pending = [p for p in pending if p[0] not in forgotten]
+        for word, prev in self._pending:
+            self._add(word, prev)
+        if self._pending:
+            if self.on_dirty:
+                self.on_dirty()
+            else:
+                self.flush()
 
     def _save(self):
         try:
@@ -142,7 +198,9 @@ class Learned:
                 json.dump({"words": self.words, "bigrams": self.bigrams}, f, ensure_ascii=False)
             os.replace(tmp, self.path)
         except OSError:
-            pass
+            return
+        self._pending = []
+        self._saved = set(self.words)
 
 
 class Suggester:
@@ -171,9 +229,8 @@ class Suggester:
             if word not in scored or scored[word] < score:
                 scored[word] = score
 
-        for w, n in self.learned.words.items():
-            if normalize(w).startswith(norm):
-                add(w, USER_BOOST * math.log1p(n) + 100)
+        for w in self.learned.with_prefix(norm):
+            add(w, USER_BOOST * math.log1p(self.learned.words[w]) + 100)
         if d:
             for n in d.with_prefix(norm):
                 for w, fr in d.by_norm[n]:
