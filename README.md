@@ -31,7 +31,7 @@ scripts/i18n                                                                  # 
 ```
 
 Alpine package: `abuild -r` in the repository root. It installs `titan-keyboard` (the daemon), `titan-keyboard-settings`
-and the settings `.desktop` file; code goes to `/usr/lib/titan/titan_keyboard`, data to `/usr/share/titan-keyboard/data`.
+and the settings `.desktop` file; code goes to `/usr/lib/titan/titan_keyboard`, data to `/usr/share/titan-keyboard/data` (another location: `TITAN_KEYBOARD_DATA`).
 
 Settings live in `~/.config/titan/keyboard/config.toml` (reloaded on the fly, `reload` command),
 learned words in `~/.local/share/titan/keyboard/learned.json`, clipboard history in `$XDG_DATA_HOME/titan/clipboard.json`.

@@ -31,7 +31,7 @@ scripts/i18n                                                                  # 
 ```
 
 Пакет для Alpine: `abuild -r` в корне репозитория. Ставит `titan-keyboard` (демон), `titan-keyboard-settings`
-и `.desktop` настроек; код — в `/usr/lib/titan/titan_keyboard`, данные — в `/usr/share/titan-keyboard/data`.
+и `.desktop` настроек; код — в `/usr/lib/titan/titan_keyboard`, данные — в `/usr/share/titan-keyboard/data` (другое место — переменная `TITAN_KEYBOARD_DATA`).
 
 Настройки — `~/.config/titan/keyboard/config.toml` (перечитываются на лету, команда `reload`),
 выученные слова — `~/.local/share/titan/keyboard/learned.json`, история буфера — `$XDG_DATA_HOME/titan/clipboard.json`.
