@@ -21,6 +21,7 @@
     WAYLAND_DISPLAY=wayland-2 python3 -m titan_keyboard.daemon
 """
 
+from dataclasses import dataclass
 import fcntl
 import json
 import math
@@ -61,6 +62,7 @@ LEAVE_FIELD_MS = 1000      # поле погасло и не вернулось 
 TERMINAL_APPS = re.compile(r"^(foot|footclient|Alacritty|kitty|org\.wezfurlong\.wezterm|com\.mitchellh\.ghostty"
                            r"|org\.gnome\.(Console|Terminal|Ptyxis)|org\.kde\.konsole|xterm|URxvt)$")
 TERMINAL_PURPOSE = 13      # zwp_text_input_v3.content_purpose.terminal
+CHROMIUM_APPS = ("chromium", "chromium-browser", "google-chrome")
 # полоса доп. клавиш терминала — как в Termux
 TERMINAL_KEYS = [("Esc", "key", "esc"), ("Tab", "key", "tab"), ("Ctrl", "mod", "ctrl"), ("Alt", "mod", "meta"),
                  ("←", "key", "left"), ("↓", "key", "down"), ("↑", "key", "up"), ("→", "key", "right"),
@@ -86,6 +88,15 @@ COPY_TIMEOUT_S = 2         # wl-copy, который не завершился �
 
 def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+@dataclass
+class PendingTap:
+    key: str
+    text: str
+    field: int
+    check_until: float | None = None
+    expected: bytes | None = None
 
 
 def find_keyboard():
@@ -122,6 +133,7 @@ class Daemon:
         self.ui = UInput({E.EV_KEY: list(range(1, 249)) + [E.KEY_BACK, E.KEY_APPSELECT]},
                          name="titan-keyboard-virtual")
         self.variations = Variations()
+        self.pending_tap = None
         self._load_config()
         self.t0 = time.monotonic()
         self.subscribers = []
@@ -171,6 +183,7 @@ class Daemon:
     # ---------------------------------------------------------- настройки
 
     def _load_config(self):
+        self._finish_tap()
         layouts = {f[:-5] for f in os.listdir(f"{DATA}/layouts") if f.endswith(".json")}
         self.cfg = config.load(available_layouts=layouts)
         for p in self.cfg.problems:
@@ -233,6 +246,10 @@ class Daemon:
             d = self.engine.next_deadline()
             if d is not None:
                 when.append(d)
+            if self.pending_tap:
+                deadline = self.engine.multitap_deadline(self.pending_tap.key)
+                if deadline is not None:
+                    when.append(self.pending_tap.check_until or deadline)
         if self.sym_hold:
             when.append(self.sym_hold[0] + self.engine.long_press_s)
         if self.paste_pending:
@@ -259,6 +276,15 @@ class Daemon:
             self._paste_by_keys(text)          # поле так и не вернулось — вставим через буфер
         if self.titan and self.ime.state.active:
             actions = self.engine.tick(now)    # долгое нажатие
+            if self.pending_tap:
+                deadline = self.engine.multitap_deadline(self.pending_tap.key)
+                if deadline is None:
+                    # При удержании итоговая буква заменит preedit сама.
+                    self.pending_tap = None
+                    if actions and isinstance(actions[0], Delete):
+                        actions = actions[1:]
+                elif now >= deadline:
+                    self._confirm_tap(now)
             if actions:
                 self._apply(actions)
         self._schedule()
@@ -361,7 +387,10 @@ class Daemon:
             if msg.get("cmd") == "retract":
                 self._retract(msg.get("key"))
             elif msg.get("cmd") == "app":
-                self.app_id = msg.get("id") or ""
+                app = msg.get("id") or ""
+                if app != self.app_id:
+                    self._finish_tap(commit=False)
+                self.app_id = app
                 self._update_terminal()
             elif msg.get("cmd") in ("mouse", "passthrough"):
                 # режим мыши и меню питания titan-gestured: все клавиши — ему
@@ -387,6 +416,9 @@ class Daemon:
 
     def _retract(self, key):
         """Подписчик понял, что нажатие было жестом: стереть символ, вставленный этой клавишей."""
+        if self.pending_tap and self.pending_tap.key == key:
+            self._finish_tap(commit=False)
+            return
         self.engine.cancel(key)
         last = self.last_commit
         self.last_commit = None
@@ -491,6 +523,10 @@ class Daemon:
     def _field(self, st):
         if self.ime is None:
             return                               # IME ещё создаётся; состояние подхватим после
+        if self.pending_tap and (not st.active or st.private or self.pending_tap.field != self.ime.activations):
+            self._finish_tap(commit=False)
+        elif self.pending_tap and self.pending_tap.check_until is not None:
+            self._finish_tap(commit=st.text.encode() != self.pending_tap.expected)
         if st.active and self.clipboard.expire():
             self._clipboard_changed()            # после сна телефона таймер мог не успеть
         if self.paste_pending and st.active and self.ime.available:
@@ -563,7 +599,7 @@ class Daemon:
                 and self.engine.sym_page != self.engine.CLIPBOARD_PAGE:
             entries = self._terminal_entries()
         elif self.titan and st.active and self.ime.available:
-            before = self.ime.before
+            before = self.ime.before + (self.pending_tap.text if self.pending_tap else "")
             pol = self._policy()
             word, prev = current_word(before)
             q = self.expander.query(before)
@@ -610,6 +646,7 @@ class Daemon:
         _, _, (kind, old, new) = self.entries[i]
         if not new:
             return
+        self._finish_tap()
         if kind == "key":
             self._apply([Keys(new)])
             return
@@ -797,6 +834,7 @@ class Daemon:
             return
         self.titan = on
         if not on:
+            self._finish_tap()
             for code in list(self.raw_down):
                 self._emit(code, 0)
             self.raw_down.clear()
@@ -852,6 +890,36 @@ class Daemon:
         self._emit(code, 1)
         self._emit(code, 0)
 
+    def _confirm_tap(self, now):
+        tap = self.pending_tap
+        if tap.check_until is not None:
+            if now >= tap.check_until:
+                self._finish_tap()
+            return
+        # Щелчок в том же поле может зафиксировать preedit в Chromium до таймера.
+        # Повтор текущего preedit запрашивает отложенный surrounding_text. Ждём
+        # только до следующего done или 50 мс, без блокировки клавиатуры.
+        st = self.ime.state
+        raw = st.text.encode()
+        lo, hi = sorted((st.cursor, st.anchor))
+        tap.expected = raw[:lo] + tap.text.encode() + raw[hi:]
+        tap.check_until = now + .05
+        self.ime.preedit(tap.text)
+
+    def _finish_tap(self, commit=True):
+        if not self.pending_tap:
+            return
+        tap = self.pending_tap
+        self.pending_tap = None
+        self.engine.cancel(tap.key)
+        self.last_commit = None
+        if self.ime.state.active and tap.field == self.ime.activations:
+            if commit:
+                self.ime.commit_string(tap.text)
+                self.last_commit = (tap.key, tap.text)
+            else:
+                self.ime.preedit("")
+
     def _key(self, code, value, t):
         """t — время события (секунды от self.t0, часы time.monotonic)."""
         ctl = self.control.get(code)
@@ -870,13 +938,30 @@ class Daemon:
             self.publish(ev="key", code=code, key=self.keymap.get(code), v=value, t=t, consumed=False)
             return
         if value == 2:
-            if code in self.raw_down:
+            if code in self.swallowed and self.keymap.get(code) == "BKSP":
+                # Тап отменил preedit, удержание стирает предшествующий текст.
+                self.swallowed.remove(code)
+                self._raw(code, 1)
+                self.publish(ev="key", code=code, key="BKSP", v=1, t=t, consumed=True)
+            elif code in self.raw_down:
                 self._emit(code, 2)       # автоповтор клавиш, которые идут как есть
             return
         if code in CTRL:
             self.ctrl = max(0, self.ctrl + (1 if value else -1))
         name = self.keymap.get(code)
         field = self.ime.state.active and self.ime.available
+
+        if self.pending_tap and value == 1:
+            pending_key = self.pending_tap.key
+            deadline = self.engine.multitap_deadline(pending_key)
+            if deadline is None or t >= deadline:
+                self._finish_tap()
+            elif name == "BKSP" and not self.ctrl:
+                self._finish_tap(commit=False)
+                self.swallowed.add(code)
+                return
+            elif name != pending_key:
+                self._finish_tap()
 
         # ◁ при открытой панели буфера закрывает её — и дальше (оболочке, программе) не идёт
         if value == 0 and code in self.swallowed:
@@ -920,12 +1005,21 @@ class Daemon:
         if field and value == 1 and (name in ENGINE_KEYS or name in TEXT_RAW):
             self._start_typing()
         if field and name in ENGINE_KEYS:
-            if value == 1 and len(name) == 1:
+            if value == 1 and len(name) == 1 and not self.pending_tap:
                 self._maybe_autocap()
             before = self.engine.state()
             actions = self.engine.key_down(name, t) if value else self.engine.key_up(name, t)
             commits = [a.text for a in actions if isinstance(a, Commit)]
-            if value and commits:
+            # В Chromium последовательные delete_surrounding_text могут потеряться.
+            # Меняем только preedit и вставляем окончательную букву один раз.
+            if (value and commits and self.app_id in CHROMIUM_APPS and not self.ime.state.private
+                    and self.engine.multitap_deadline(name) is not None):
+                self.engine.begin_preedit(name)
+                self.pending_tap = PendingTap(name, commits[-1], self.ime.activations)
+                self.ime.preedit(commits[-1])
+                self.last_commit = None
+                actions = []
+            elif value and commits:
                 self.last_commit = (name, commits[-1])
             self._apply(actions)
             if self.engine.state() != before:

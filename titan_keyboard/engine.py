@@ -267,6 +267,22 @@ class Engine:
             times += [p[0] + self.long_press_s for p in self._press.values() if not p[3]]
         return min(times, default=None)
 
+    def begin_preedit(self, key):
+        """При перекрытии клавиш удержание может менять только последнюю букву."""
+        for earlier in list(self._press):
+            if earlier != key:
+                self._press.pop(earlier)
+
+    def multitap_deadline(self, key):
+        """Срок выбора буквы для IME с предварительным вводом."""
+        if not self._multi or self._multi[0] != key:
+            return None
+        deadline = self._multi[2] + self.multitap_s
+        press = self._press.get(key)
+        if press and not press[3] and self.long_press != "off":
+            deadline = max(deadline, press[0] + self.long_press_s)
+        return deadline
+
     def cancel(self, key):
         """Нажатие оказалось жестом («нажал и повёл»): забыть его — ни долгого нажатия, ни мульти-тапа."""
         self._press.pop(key, None)
