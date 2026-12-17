@@ -63,6 +63,7 @@ class InputMethod:
         self._pend_add = ""
         self._pend_del = 0
         self.available = True
+        self.activations = 0      # сколько раз поле получало фокус: новое поле — новое число
         self._pending = _Pending()
         self.display = Display()
         self.display.connect()
@@ -109,6 +110,7 @@ class InputMethod:
         p, s = self._pending, self.state
         s.serial += 1
         if p.active is True:
+            self.activations += 1
             s.active, s.text, s.cursor, s.anchor, s.hint, s.purpose = True, "", 0, 0, 0, 0
             self._pend_add, self._pend_del = "", 0
         elif p.active is False:

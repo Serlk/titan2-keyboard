@@ -170,6 +170,37 @@ class Engine:
                 "ctrl": self.ctrl.state, "meta": self.meta.state, "sym": self.sym_page,
                 "terminal": self.terminal}
 
+    # ---------------------------------------------------------- вне поля ввода
+
+    MOD_KEYS = ("SHIFT", "ALT", "FN", "SYM")
+
+    def clear(self, key):
+        """Клавиша модификатора нажата вне поля: горящий индикатор гаснет. True — было что гасить
+        (тогда нажатие съедается: грамматике жестов оно не идёт)."""
+        if key == "SYM":
+            if not self.sym_page:
+                return False
+            self.sym_page = 0
+            return True
+        mod = {"SHIFT": self.shift, "ALT": self.alt, "FN": self.ctrl}.get(key)
+        if mod is None or mod.state == "off":
+            return False
+        mod.reset()
+        return True
+
+    def leave_field(self):
+        """Поле ввода покинуто: одноразовые модификаторы и страница sym не переходят в другое место
+        (в другое поле, на главный экран). Зафиксированные ⇧ alt fn остаются — как Caps Lock — и
+        гаснут нажатием своей клавиши где угодно. True — что-то поменялось."""
+        changed = bool(self.sym_page)
+        self.sym_page = 0
+        for mod in (self.shift, self.alt, self.ctrl, self.meta):
+            if mod.one_shot and not mod.latched:
+                mod.one_shot = False
+                changed = True
+        self._multi = None
+        return changed
+
     # ---------------------------------------------------------- события
 
     def key_down(self, key, t):

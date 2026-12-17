@@ -18,7 +18,7 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gtk4LayerShell", "1.0")
 gi.require_version("PangoCairo", "1.0")
-from gi.repository import Gdk, Gtk, Gtk4LayerShell as LS, Pango, PangoCairo  # noqa: E402
+from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as LS, Pango, PangoCairo  # noqa: E402
 
 from .theme import C, follow  # noqa: E402
 
@@ -42,7 +42,7 @@ def _color(name, state):
 
 
 def _rrect(cr, x, y, w, h, r):
-    r = min(r, w / 2, h / 2)
+    r = min(r * C.rounding, w / 2, h / 2)
     cr.new_sub_path()
     cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
     cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
@@ -102,6 +102,11 @@ class LedBar:
 
 
 BAR_HEIGHT = 30
+# свайп вверх с полосы — как с нижнего края оболочки (её край на это время убран): домой, а
+# вверх и задержать палец — недавние. Пороги те же, что у края (Field / Signal PanelEdge.qml).
+SWIPE_UP = 24              # px вверх, и больше, чем вбок
+TAP_SLOP = 12              # сдвиг, до которого касание — ещё тап по пункту
+HOLD_MS = 300
 
 
 class ItemsBar:
@@ -112,9 +117,11 @@ class ItemsBar:
     становится ниже, ничего не перекрывается.
     """
 
-    def __init__(self, on_pick):
+    def __init__(self, on_pick, on_nav=None):
         self.items = []          # [(подпись, приглушённая?)]
         self.on_pick = on_pick
+        self.on_nav = on_nav or (lambda action: None)
+        self._drag = None        # {"x": начало, "fired": bool, "still": (dx, dy), "hold": id таймера}
         self.win = Gtk.Window()
         self.win.add_css_class("titan-led")
         LS.init_for_window(self.win)
@@ -129,9 +136,12 @@ class ItemsBar:
         self.area.set_content_height(BAR_HEIGHT)
         self.area.set_draw_func(self._draw)
         follow(self.area.queue_draw)
-        click = Gtk.GestureClick()
-        click.connect("released", self._clicked)
-        self.area.add_controller(click)
+        # тап — выбор пункта, свайп вверх — навигация: одно касание, решает его путь
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self._begin)
+        drag.connect("drag-update", self._update)
+        drag.connect("drag-end", self._end)
+        self.area.add_controller(drag)
         self.win.set_child(self.area)
         self.shown = False
 
@@ -147,10 +157,55 @@ class ItemsBar:
                 self.win.set_visible(False)
         self.area.queue_draw()
 
-    def _clicked(self, gesture, n, x, y):
+    def _begin(self, gesture, x, y):
+        self._drag = {"x": x, "fired": False, "still": (0.0, 0.0), "hold": None}
+
+    @staticmethod
+    def _up(dx, dy):
+        return -dy >= SWIPE_UP and -dy > abs(dx)
+
+    def _stop_hold(self):
+        d = self._drag
+        if d and d["hold"] is not None:
+            GLib.source_remove(d["hold"])
+            d["hold"] = None
+
+    def _held(self):
+        d = self._drag
+        if d:
+            d["hold"] = None
+            if not d["fired"]:
+                d["fired"] = True
+                self.on_nav("tasks")
+        return False
+
+    def _update(self, gesture, dx, dy):
+        d = self._drag
+        if not d or d["fired"]:
+            return
+        # вверх и палец замер — недавние; пока палец едет, отсчёт начинается заново
+        if abs(dx - d["still"][0]) > 6 or abs(dy - d["still"][1]) > 6:
+            d["still"] = (dx, dy)
+            self._stop_hold()
+            if self._up(dx, dy):
+                d["hold"] = GLib.timeout_add(HOLD_MS, self._held)
+        if not self._up(dx, dy):
+            self._stop_hold()
+
+    def _end(self, gesture, dx, dy):
+        d, self._drag = self._drag, None
+        if not d:
+            return
+        if d["hold"] is not None:
+            GLib.source_remove(d["hold"])
+        if d["fired"]:
+            return
+        if self._up(dx, dy):
+            self.on_nav("home")
+            return
         w = self.area.get_width()
-        if self.items and w:
-            self.on_pick(min(len(self.items) - 1, int(x / w * len(self.items))))
+        if abs(dx) <= TAP_SLOP and abs(dy) <= TAP_SLOP and self.items and w:
+            self.on_pick(min(len(self.items) - 1, max(0, int(d["x"] / w * len(self.items)))))
 
     def _draw(self, area, cr, w, h):
         # на стекле — полупрозрачная панель поверх размытого окна; без размытия — сплошная

@@ -27,6 +27,33 @@ class TestEngine(unittest.TestCase):
                 s = s[:-a.chars]
         return s
 
+    def test_lit_modifier_clears_outside_a_field(self):
+        self.tap("SYM")
+        self.tap("SYM")
+        self.assertEqual(self.e.state()["sym"], 2)
+        self.assertTrue(self.e.clear("SYM"))
+        self.assertEqual(self.e.state()["sym"], 0)
+        self.assertFalse(self.e.clear("SYM"))          # nothing lit: the key goes on to the gestures
+        self.tap("ALT")
+        self.tap("ALT", gap=0.1)                       # double tap: locked
+        self.assertEqual(self.e.state()["alt"], "lock")
+        self.assertFalse(self.e.clear("SHIFT"))
+        self.assertTrue(self.e.clear("ALT"))
+        self.assertEqual(self.e.state()["alt"], "off")
+        self.assertFalse(self.e.clear("A"))
+
+    def test_leaving_a_field_drops_one_shots_keeps_locks(self):
+        self.tap("FN")
+        self.tap("FN", gap=0.1)
+        self.tap("SHIFT")
+        self.assertTrue(self.e.leave_field())
+        st = self.e.state()
+        self.assertEqual((st["shift"], st["ctrl"]), ("off", "lock"))
+        self.assertFalse(self.e.leave_field())
+        self.tap("SYM")                                # the sym page is a mode of the field
+        self.assertTrue(self.e.leave_field())
+        self.assertEqual(self.e.state()["sym"], 0)
+
     def test_plain_letters(self):
         self.assertEqual(self.text("HELLO"), "hello")
 

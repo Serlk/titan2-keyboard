@@ -46,6 +46,7 @@ gi.require_version("Gtk4LayerShell", "1.0")
 from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as LS, Pango  # noqa: E402
 
 from .i18n import _  # noqa: E402
+from . import theme  # noqa: E402
 
 try:
     import titan_theme
@@ -60,33 +61,35 @@ window.titan-clip { background: alpha(black, 0.28); }
 .titan-clip-card {
     background: alpha(@titan_surface, %(alpha).2f);
     border: 1px solid alpha(@titan_text, 0.08);
-    border-radius: 18px;
+    border-radius: %(r18)dpx;
     box-shadow: 0 8px 28px alpha(black, 0.45);
     padding: 12px;
 }
 .titan-clip-card label { color: @titan_text; }
 .titan-clip-card .dim { color: @titan_muted; font-size: 0.85em; }
 .titan-clip-card list { background: none; }
-.titan-clip-card row { border-radius: 12px; padding: 8px 10px; margin: 2px 0; }
+.titan-clip-card row { border-radius: %(r12)dpx; padding: 8px 10px; margin: 2px 0; }
 .titan-clip-card row:selected { background: alpha(@titan_accent, 0.28); }
 .titan-clip-card row.pinned { background: alpha(@titan_accent, 0.10); }
-.titan-clip-card button.flat { min-width: 32px; min-height: 32px; border-radius: 16px; }
+.titan-clip-card button.flat { min-width: 32px; min-height: 32px; border-radius: %(r16)dpx; }
 .titan-clip-card .titan-clip-title { font-weight: bold; font-size: 1.1em; }
-.titan-clip-remorse { background: alpha(@titan_warn, 0.22); border-radius: 12px; padding: 6px 10px; }
+.titan-clip-remorse { background: alpha(@titan_warn, 0.22); border-radius: %(r12)dpx; padding: 6px 10px; }
 """
 
 FALLBACK = {"surface": "#181a20", "text": "#eceef2", "muted": "#8c929e", "accent": "#409cff", "warn": "#f0b33d"}
 
 
 def _theme_css():
-    if titan_theme:
-        t = titan_theme.load()
-        head = titan_theme.gtk_css(t)
-        alpha = 1.0       # под карточкой не размыто (подложка на весь экран) — сплошная, иначе просвечивает текст
+    # под карточкой не размыто (подложка на весь экран) — сплошная, иначе просвечивает текст
+    if theme.FIELD_SIGNAL:
+        head = "".join(f"@define-color titan_{k} {v};\n" for k, v in theme.gtk_colors().items())
+        head += f"window.titan-clip label {{ font-family: \"{theme.C.font}\"; }}\n"
+    elif titan_theme:
+        head = titan_theme.gtk_css(titan_theme.load())
     else:
         head = "".join(f"@define-color titan_{k} {v};\n" for k, v in FALLBACK.items())
-        alpha = 1.0
-    return head + CSS % {"alpha": alpha}
+    r = theme.C.rounding
+    return head + CSS % {"alpha": 1.0, "r18": round(18 * r), "r12": round(12 * r), "r16": round(16 * r)}
 
 
 def preview(text):

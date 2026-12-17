@@ -26,9 +26,11 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import time
 
@@ -54,6 +56,7 @@ from .words import Learned, Suggester, current_word
 WORD_END = set(" .,!?;:")
 
 RUN = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+LEAVE_FIELD_MS = 1000      # поле погасло и не вернулось за это время — значит, его покинули
 # терминалы по app_id — если программа не сообщает тип поля «терминал»
 TERMINAL_APPS = re.compile(r"^(foot|footclient|Alacritty|kitty|org\.wezfurlong\.wezterm|com\.mitchellh\.ghostty"
                            r"|org\.gnome\.(Console|Terminal|Ptyxis)|org\.kde\.konsole|xterm|URxvt)$")
@@ -124,7 +127,13 @@ class Daemon:
         self.subscribers = []
         self.mouse = False          # режим мыши titan-gestured
         self.raw_down = set()
+        self.swallowed = set()          # нажатия, съеденные демоном: их отпускание — тоже никому
+        # полосы видны только при наборе: с первого нажатия в поле до ухода из него
+        self.typing = False
+        self.typing_field = None        # номер активации поля, в котором начали набор
         self.ctrl = 0
+        self._leave_timer = None        # поле покинуто: через миг одноразовые модификаторы гаснут
+        self._bar_shown = False         # полоса пунктов видна — оболочка убирает свой нижний край
         self.titan = False
         self.shell = None
         self.expander = Expander(prefix=self.cfg.snippet_prefix)
@@ -140,7 +149,7 @@ class Daemon:
         self.app_id = ""                # программа в фокусе (сообщает titan-gestured)
         try:
             self.bar = LedBar()
-            self.items_bar = ItemsBar(self.pick)
+            self.items_bar = ItemsBar(self.pick, self._nav)
             self.symview = SymView(self._sym_pick)
         except Exception as e:          # без layer-shell клавиатура работает и без полос
             log("полосы недоступны:", e)
@@ -412,7 +421,8 @@ class Daemon:
 
     def _shell(self):
         """Индикаторы ⇧ alt sym и раскладки — в оболочку, если она есть."""
-        msg = (json.dumps({"kbd": {**self.engine.state(), "field": self.ime.state.active}}) + "\n").encode()
+        msg = (json.dumps({"kbd": {**self.engine.state(), "field": self.ime.state.active,
+                                   "bar": self._bar_shown}}) + "\n").encode()
         for _ in range(2):                    # оболочку перезапустили — одна попытка переподключиться
             if self.shell is None:
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -423,8 +433,25 @@ class Daemon:
                     sock.close()
                     return
                 self.shell = Conn(sock, self._shell_gone)
+                # оболочка рассылает события всем (экран, свет, подсветка) — клавиатуре они не нужны,
+                # но читать их надо: иначе они копятся в сокете и в памяти оболочки
+                self.shell.rwatch = GLib.io_add_watch(sock.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
+                                                      self._shell_read, self.shell)
             if self.shell.send(msg):
                 return
+
+    def _shell_read(self, fd, cond, conn):
+        try:
+            data = conn.sock.recv(65536)
+        except BlockingIOError:
+            return True
+        except OSError:
+            data = b""
+        if not data:
+            conn.rwatch = None                 # обработчик снимется сам: возвращаем False
+            self._shell_gone(conn)
+            return False
+        return True
 
     def _shell_gone(self, conn):
         conn.close()
@@ -438,12 +465,22 @@ class Daemon:
         self._refresh_items()
         self._symview()
 
+    def _typing(self):
+        """Идёт набор: в этом поле уже нажимали клавиши (фокус в пустом поле — ещё не набор)."""
+        return bool(self.titan and self.ime.state.active and self.typing_field == self.ime.activations)
+
+    def _start_typing(self):
+        if not self._typing() and self.ime.state.active:
+            self.typing_field = self.ime.activations
+            self._bar()
+            self._refresh_items()
+
     def _bar(self):
-        """Полоса видна, когда открыто поле ввода или включён модификатор."""
+        """Полоса видна при наборе или пока включён модификатор."""
         if self.bar:
             st = self.engine.state()
             on = any(st[m] != "off" for m in ("shift", "alt", "ctrl")) or st["sym"]
-            self.bar.update(st, self.titan and (self.ime.state.active or bool(on)))
+            self.bar.update(st, self.titan and (self._typing() or bool(on)))
 
     # ---------------------------------------------------------- поле ввода
 
@@ -463,6 +500,11 @@ class Daemon:
                 log("буфер: вставлено в поле,", len(text), "симв.")
             else:
                 self._paste_by_keys(text)
+        if st.active:
+            self._cancel_leave()
+        elif self._leave_timer is None:
+            # не сразу: программы гасят и снова включают поле при смене фокуса внутри окна
+            self._leave_timer = GLib.timeout_add(LEAVE_FIELD_MS, self._left_field)
         self._update_terminal()
         self.publish(ev="field", **self._field_info())
         self._shell()
@@ -470,6 +512,29 @@ class Daemon:
         self._refresh_items()
         self._symview()
         self._schedule()
+
+    def _cancel_leave(self):
+        if self._leave_timer is not None:
+            GLib.source_remove(self._leave_timer)
+            self._leave_timer = None
+
+    def _left_field(self):
+        self._leave_timer = None
+        if not self.ime.state.active and self.engine.leave_field():
+            log("поле покинуто: одноразовые модификаторы и sym сняты")
+            self._state_changed()
+        return False
+
+    def _nav(self, action):
+        """Свайп вверх с полосы пунктов: домой (с удержанием — недавние), как с нижнего края оболочки."""
+        if not os.environ.get("FIELD_SIGNAL_CONTROL"):
+            return
+        program = os.environ.get("FIELD_SIGNAL_CTL") or shutil.which("field-signal-ctl") or "field-signal-ctl"
+        try:
+            subprocess.Popen([program, action], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError as e:
+            log("навигация:", e)
 
     # ---------------------------------------------------------- полоса вариаций и раскрытия
 
@@ -523,13 +588,19 @@ class Daemon:
                                                 es["shift"] != "off", es["alt"] != "off"):
                     entries.append((it.text, not it.replace_last,
                                     ("replace", before[-1:], it.text) if it.replace_last else ("insert", "", it.text)))
+        if not self._typing():
+            entries = []                      # фокус в поле, но набора ещё нет — полосы нет
         self.entries = entries[:len(TERMINAL_KEYS) if self.engine.terminal else 7]
-        if self.titan and st.active and self.ime.available and not self.engine.terminal \
+        if self._typing() and self.ime.available and not self.engine.terminal \
                 and self.cfg.clipboard_history and not self._private_field():
             # вход в панель буфера — последним пунктом полосы
             self.entries = self.entries[:6] + [("📋", True, ("clipboard", "", "open"))]
         if self.items_bar:
             self.items_bar.update([(label, quiet) for label, quiet, _ in self.entries])
+        shown = bool(self.items_bar and self.items_bar.shown)
+        if shown != self._bar_shown:
+            self._bar_shown = shown
+            self._shell()
         self.publish(ev="bar", n=len(self.entries))
 
     def pick(self, i):
@@ -807,6 +878,15 @@ class Daemon:
         name = self.keymap.get(code)
         field = self.ime.state.active and self.ime.available
 
+        # ◁ при открытой панели буфера закрывает её — и дальше (оболочке, программе) не идёт
+        if value == 0 and code in self.swallowed:
+            self.swallowed.discard(code)
+            return
+        if value == 1 and name == "BACK" and self.clip_panel and self.clip_panel.is_open:
+            self.swallowed.add(code)
+            self.clip_panel.close()
+            return
+
         # отпускание идёт туда же, куда ушло нажатие
         if value == 0 and code in self.raw_down:
             self.raw_down.discard(code)
@@ -837,6 +917,8 @@ class Daemon:
                 self.sym_hold = None
         elif value == 1 and self.sym_hold is not None:
             self.sym_hold = None                 # sym + другая клавиша — не удержание
+        if field and value == 1 and (name in ENGINE_KEYS or name in TEXT_RAW):
+            self._start_typing()
         if field and name in ENGINE_KEYS:
             if value == 1 and len(name) == 1:
                 self._maybe_autocap()
@@ -853,6 +935,14 @@ class Daemon:
         if field and name in TEXT_RAW:
             self._raw(code, value)
             self.publish(ev="key", code=code, key=name, v=value, t=t, consumed=True)
+            return
+
+        # вне поля горящий модификатор гаснет нажатием своей клавиши (иначе снять его можно было
+        # только вернувшись в поле); нажатие и отпускание никуда дальше не идут
+        if not field and value == 1 and name in self.engine.MOD_KEYS and self.engine.clear(name):
+            self.swallowed.add(code)
+            log("вне поля:", name, "снят")
+            self._state_changed()
             return
 
         # вне поля ввода и функциональные клавиши — грамматике жестов
